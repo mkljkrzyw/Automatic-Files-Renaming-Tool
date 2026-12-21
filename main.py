@@ -1,14 +1,15 @@
-"""Rename files by date and organize them into month folders."""
+"""Rename files using their timestamps and organize them into month folders."""
 
+import argparse
+import os
+import re
+import sys
 from datetime import datetime
 from pathlib import Path
-import re
 from typing import List, Optional, Tuple
 
 
-TARGET_FOLDER = Path(r"E:\prezenty\zdjecia do albumow")
-DATE_SOURCE = "modified"
-START_INDEX = 1
+Job = Tuple[Path, Path]
 
 MONTH_NAMES = (
     "January",
@@ -30,7 +31,7 @@ NAMED_FILE_PATTERNS = (
 )
 
 
-def file_suffix(file_path: Path) -> str:
+def _file_suffix(file_path: Path) -> str:
     suffixes = file_path.suffixes
     if suffixes:
         return "".join(suffixes)
@@ -39,9 +40,10 @@ def file_suffix(file_path: Path) -> str:
     return ""
 
 
-def parse_named_file(file_path: Path) -> Optional[Tuple[int, datetime]]:
-    suffix = file_suffix(file_path)
+def _parse_named_file(file_path: Path) -> Optional[Tuple[int, datetime]]:
+    suffix = _file_suffix(file_path)
     stem = file_path.name[:-len(suffix)] if suffix else file_path.name
+
     for pattern, date_format in NAMED_FILE_PATTERNS:
         match = pattern.fullmatch(stem)
         if match:
@@ -53,71 +55,72 @@ def parse_named_file(file_path: Path) -> Optional[Tuple[int, datetime]]:
     return None
 
 
-def prepare_jobs() -> List[Tuple[Path, Path]]:
-    if not TARGET_FOLDER.is_dir():
-        raise NotADirectoryError("Nie znaleziono folderu: {}".format(TARGET_FOLDER))
-    if DATE_SOURCE not in ("modified", "created"):
-        raise ValueError('DATE_SOURCE musi mieć wartość "modified" albo "created".')
+def build_plan(folder: Path, date_source: str = "modified") -> List[Job]:
+    """Build a collision-checked plan for files directly inside ``folder``."""
+    if not folder.is_dir():
+        raise NotADirectoryError("The target folder does not exist: {}".format(folder))
+    if date_source not in ("modified", "created"):
+        raise ValueError('date_source must be either "modified" or "created".')
 
-    existing_named_files = []
-    unprocessed_files = []
-    highest_index = START_INDEX - 1
+    already_named = []
+    unprocessed = []
+    used_indices = set()
 
-    for file_path in TARGET_FOLDER.iterdir():
+    for file_path in folder.iterdir():
         if not file_path.is_file():
             continue
 
-        parsed_name = parse_named_file(file_path)
+        parsed_name = _parse_named_file(file_path)
         if parsed_name is not None:
             index, file_date = parsed_name
-            existing_named_files.append((file_path, index, file_date))
-            highest_index = max(highest_index, index)
+            if index in used_indices:
+                raise ValueError(
+                    "More than one file already uses index {}.".format(index)
+                )
+            used_indices.add(index)
+            already_named.append((file_path, index, file_date))
             continue
 
         stat = file_path.stat()
-        timestamp = stat.st_mtime if DATE_SOURCE == "modified" else stat.st_ctime
-        unprocessed_files.append((file_path, timestamp))
+        timestamp = stat.st_mtime if date_source == "modified" else stat.st_ctime
+        unprocessed.append((file_path, timestamp))
 
-    if not existing_named_files and not unprocessed_files:
-        raise FileNotFoundError(
-            "Nie znaleziono plików do uporządkowania w: {}".format(TARGET_FOLDER)
-        )
+    if not already_named and not unprocessed:
+        raise FileNotFoundError("No files to organize were found in: {}".format(folder))
 
-    unprocessed_files.sort(key=lambda item: (-item[1], item[0].name.casefold()))
-    dated_files = [
-        (file_path, index, file_date)
-        for file_path, index, file_date in existing_named_files
-    ]
-    for index, (file_path, timestamp) in enumerate(
-        unprocessed_files, start=highest_index + 1
-    ):
-        dated_files.append((file_path, index, datetime.fromtimestamp(timestamp)))
+    unprocessed.sort(key=lambda item: (-item[1], item[0].name.casefold()))
+    numbered_files = list(already_named)
+    next_index = max(used_indices, default=0) + 1
+    for index, (file_path, timestamp) in enumerate(unprocessed, start=next_index):
+        numbered_files.append((file_path, index, datetime.fromtimestamp(timestamp)))
 
+    numbered_files.sort(key=lambda item: item[1])
     jobs = []
     seen_destinations = set()
-    for file_path, index, file_date in dated_files:
-        month_folder = TARGET_FOLDER / "{}{}".format(
+
+    for file_path, index, file_date in numbered_files:
+        month_folder = folder / "{}{}".format(
             MONTH_NAMES[file_date.month - 1], file_date.year
         )
-        suffix = file_suffix(file_path)
+        suffix = _file_suffix(file_path)
         destination = month_folder / "{}_{}{}".format(
             index, file_date.strftime("%d-%m-%Y"), suffix
         )
-        resolved_destination = destination.resolve()
+        destination_key = os.path.normcase(str(destination.resolve()))
 
-        if resolved_destination in seen_destinations:
+        if destination_key in seen_destinations:
             raise FileExistsError(
-                "Kilka plików ma tę samą nazwę docelową: {}".format(destination)
+                "Multiple files map to the same destination: {}".format(destination)
             )
-        seen_destinations.add(resolved_destination)
+        seen_destinations.add(destination_key)
 
         if month_folder.exists() and not month_folder.is_dir():
             raise NotADirectoryError(
-                "Ścieżka folderu miesiąca jest już zajęta: {}".format(month_folder)
+                "A file already occupies the month-folder path: {}".format(month_folder)
             )
-        if destination.exists() and destination.resolve() != file_path.resolve():
+        if destination.exists():
             raise FileExistsError(
-                "Plik docelowy już istnieje: {}".format(destination)
+                "The destination file already exists: {}".format(destination)
             )
 
         jobs.append((file_path, destination))
@@ -125,24 +128,15 @@ def prepare_jobs() -> List[Tuple[Path, Path]]:
     return jobs
 
 
-def process_files() -> None:
-    jobs = prepare_jobs()
-    print("Plan zmiany nazw i przeniesienia ({} plików):".format(len(jobs)))
-    for source, destination in jobs:
-        print(
-            "{} -> {}\\{}".format(
-                source.name, destination.parent.name, destination.name
-            )
-        )
-
-    confirmation = input('Wpisz TAK, aby wykonać zmiany (cokolwiek innego anuluje): ')
-    if confirmation.strip().upper() != "TAK":
-        print("Anulowano. Nie zmieniono nazw ani lokalizacji.")
-        return
-
-    month_folders = sorted({destination.parent for _, destination in jobs})
+def apply_plan(jobs: List[Job]) -> int:
+    """Create month folders and move files, attempting rollback on failure."""
+    month_folders = sorted(
+        {destination.parent for _, destination in jobs},
+        key=lambda path: str(path).casefold(),
+    )
     created_folders = []
     moved_files = []
+
     try:
         for month_folder in month_folders:
             if not month_folder.exists():
@@ -161,24 +155,90 @@ def process_files() -> None:
                 rollback_errors.append(
                     "{} -> {}: {}".format(destination, source, rollback_error)
                 )
+
         for month_folder in reversed(created_folders):
             try:
                 month_folder.rmdir()
             except OSError as cleanup_error:
                 rollback_errors.append(
-                    "Nie można usunąć pustego folderu {}: {}".format(
+                    "Could not remove empty folder {}: {}".format(
                         month_folder, cleanup_error
                     )
                 )
+
         if rollback_errors:
             raise RuntimeError(
-                "Operacja nie powiodła się, a cofnięcie części zmian również "
-                "zakończyło się błędem: {}".format("; ".join(rollback_errors))
+                "The operation failed and rollback was incomplete: {}".format(
+                    "; ".join(rollback_errors)
+                )
             ) from error
         raise
 
-    print("Zmieniono nazwy i przeniesiono {} plików.".format(len(moved_files)))
+    return len(moved_files)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Rename files from their timestamps and move them into "
+            "month-and-year folders."
+        )
+    )
+    parser.add_argument(
+        "--folder",
+        required=True,
+        type=Path,
+        help="Folder containing the files to organize (not searched recursively).",
+    )
+    parser.add_argument(
+        "--date-source",
+        choices=("modified", "created"),
+        default="modified",
+        help="Timestamp used for new filenames and folder names (default: modified).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the planned changes without modifying any files.",
+    )
+    args = parser.parse_args(argv)
+    folder = args.folder.expanduser().resolve()
+
+    try:
+        jobs = build_plan(folder, args.date_source)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+    print("Planned changes ({} files):".format(len(jobs)))
+    for source, destination in jobs:
+        relative_destination = destination.relative_to(folder).as_posix()
+        print("{} -> {}".format(source.name, relative_destination))
+
+    if args.dry_run:
+        print("Dry run complete. No files were changed.")
+        return 0
+
+    try:
+        confirmation = input(
+            'Type YES to rename and move these files (anything else cancels): '
+        )
+    except EOFError:
+        print("No confirmation received. No files were changed.", file=sys.stderr)
+        return 1
+
+    if confirmation.strip().upper() != "YES":
+        print("Cancelled. No files were changed.")
+        return 0
+
+    try:
+        moved_count = apply_plan(jobs)
+    except (OSError, RuntimeError) as error:
+        print("Error: {}".format(error), file=sys.stderr)
+        return 1
+
+    print("Successfully renamed and moved {} files.".format(moved_count))
+    return 0
 
 
 if __name__ == "__main__":
-    process_files()
+    raise SystemExit(main())
